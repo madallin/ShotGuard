@@ -164,6 +164,34 @@ static void captureState(std::ostream& out,uintptr_t ped){
   out<<",\"up\":";vectorJson(out,reinterpret_cast<Vec3*>(c+0x1B4));
  }else out<<",\"active_camera\":null";
 }
+// SDK layout for the fingerprint-gated local player only. No target object
+// dereference, no raw pointer disclosure, no extra native calls or hooks.
+static bool aimRequested=false;
+static void boolJson(std::ostream& out,bool known,bool value){if(!known)out<<"null";else out<<(value?"true":"false");}
+static void aimingJson(std::ostream& out,uintptr_t ped,void* entity,Vec3* target){
+ uintptr_t pd=0,locked=0,playerTarget=0,vehicle=0;
+ uint32_t flags=0,pflags=0,state=0,bone=0;uint8_t slot=0;
+ const bool pKnown=get(ped+0x480,pd)&&pd;
+ const bool flagsKnown=pKnown&&get(pd+0x34,flags);
+ const bool lockKnown=get(ped+0x71C,locked),playerKnown=get(ped+0x79C,playerTarget);
+ const bool pfKnown=get(ped+0x46C,pflags),vehicleKnown=get(ped+0x58C,vehicle);
+ auto ent=reinterpret_cast<uintptr_t>(entity);
+ out<<"{\"schema\":1,\"target_pointer_present\":"<<(target?"true":"false");
+ out<<",\"have_target_selected\":";boolJson(out,flagsKnown,(flags&4)!=0);
+ out<<",\"free_aiming\":";boolJson(out,flagsKnown,(flags&8)!=0);
+ out<<",\"is_aiming_gun\":";boolJson(out,pfKnown,(pflags&16)!=0);
+ out<<",\"in_vehicle_flag\":";boolJson(out,pfKnown,(pflags&256)!=0);
+ out<<",\"vehicle_pointer_present\":";boolJson(out,vehicleKnown,vehicle!=0);
+ out<<",\"lock_on_pointer_present\":";boolJson(out,lockKnown,locked!=0);
+ out<<",\"player_target_pointer_present\":";boolJson(out,playerKnown,playerTarget!=0);
+ out<<",\"entity_matches_lock_on\":";boolJson(out,lockKnown&&ent&&locked,ent==locked);
+ out<<",\"entity_matches_player_target\":";boolJson(out,playerKnown&&ent&&playerTarget,ent==playerTarget);
+ out<<",\"ped_state\":";if(get(ped+0x530,state))out<<state;else out<<"null";
+ out<<",\"selected_weapon_slot\":";if(get(ped+0x718,slot))out<<unsigned(slot);else out<<"null";
+ out<<",\"target_bone\":";if(pKnown&&get(pd+0x70,bone))out<<bone;else out<<"null";
+ out<<",\"target_bone_offset\":";vectorJson(out,pKnown?reinterpret_cast<Vec3*>(pd+0x74):nullptr);
+ out<<'}';
+}
 // Module-relative caller location only; do not dump pointers or unrelated memory.
 static void callerJson(std::ostream& out,void* address){
  auto a=reinterpret_cast<uintptr_t>(address);auto g=gameAddress(0x400000);
@@ -233,7 +261,7 @@ static bool __fastcall recordFire(void* weapon,void*,void* firing,Vec3* origin,V
   o<<",\"target_argument\":";vectorJson(o,target);o<<",\"driveby_argument\":";vectorJson(o,driveBy);
   o<<",\"target_entity_present\":"<<(targetEntity?"true":"false")<<",\"arg6\":"<<(arg6?"true":"false")<<",\"muzzle_flag\":"<<(flash?"true":"false")<<',';
   o<<"\"caller\":";callerJson(o,caller);o<<",\"fp_state\":";fpJson(o);o<<',';
-  captureState(o,ped);o<<'}';queueFrame(o.str());
+  captureState(o,ped);if(aimRequested){o<<",\"aiming_state\":";aimingJson(o,ped,targetEntity,target);}o<<'}';queueFrame(o.str());
  }catch(...){++dropped;}}
  ShotScope scope(local?id:0);
  const bool result=originalFire(weapon,firing,origin,muzzle,targetEntity,target,driveBy,arg6,flash);
@@ -317,7 +345,7 @@ static void tryRecorder(){
  if(MH_Initialize()!=MH_OK){recordStatus("MINHOOK_INIT_FAILED");return;}
  if(MH_CreateHook(site,reinterpret_cast<void*>(&recordFire),reinterpret_cast<void**>(&originalFire))!=MH_OK){recordStatus("MINHOOK_CREATE_FAILED");return;}
  if(MH_EnableHook(site)!=MH_OK){recordStatus("MINHOOK_ENABLE_FAILED");return;}
- fireEnabled=true;recordStatus("FIRE_ENTRY_RECORDER_ENABLED");tryRays();
+ fireEnabled=true;recordStatus("FIRE_ENTRY_RECORDER_ENABLED");if(aimRequested)recordStatus("AIMING_STATE_RECORDER_ENABLED");tryRays();
  if(infoRequested){
   tryExtraHook(0x743C60,reinterpret_cast<void*>(&recordInfo),reinterpret_cast<void**>(&originalInfo),"WEAPON_INFO_RECORDER");
   tryExtraHook(0x73B380,reinterpret_cast<void*>(&recordRange),reinterpret_cast<void**>(&originalRange),"RANGE_MULTIPLIER_RECORDER");
@@ -328,6 +356,7 @@ static void setupRecorder(const std::filesystem::path& dir){
  if(!std::filesystem::exists(dir/L"ShotGuard-record.enable"))return;
  raysRequested=std::filesystem::exists(dir/L"ShotGuard-rays.enable");
  infoRequested=std::filesystem::exists(dir/L"ShotGuard-info.enable");
+ aimRequested=std::filesystem::exists(dir/L"ShotGuard-aim.enable");
  recordStatus("START_BUILD_CHECK");
  wchar_t exe[32768]{};auto n=GetModuleFileNameW(nullptr,exe,32768);
  if(!n||n>=32768||fileDigest(exe)!=expectedGame||fileDigest(std::filesystem::path(exe).parent_path()/L"samp.dll")!=expectedSamp){recordStatus("REFUSED_DISK_FINGERPRINT");return;}
