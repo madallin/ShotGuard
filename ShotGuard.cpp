@@ -22,6 +22,8 @@
 #include <cmath>
 #include <cstdint>
 #include <atomic>
+#include <intrin.h>
+#include <xmmintrin.h>
 #pragma comment(lib,"ws2_32.lib")
 #pragma comment(lib,"bcrypt.lib")
 static HMODULE selfModule;
@@ -100,7 +102,8 @@ static bool recorderAllowed=false;
 static bool raysRequested=false;
 static bool raysEnabled=false;
 static bool fireEnabled=false;
-static std::array<std::string,6> diskHashes{};
+static std::array<std::string,8> diskHashes{};
+static bool infoRequested=false;
 static thread_local unsigned long long activeShot=0;
 static thread_local unsigned int nextRay=0;
 // A nested call must restore the surrounding shot scope, even on C++ unwind.
@@ -161,9 +164,64 @@ static void captureState(std::ostream& out,uintptr_t ped){
   out<<",\"up\":";vectorJson(out,reinterpret_cast<Vec3*>(c+0x1B4));
  }else out<<",\"active_camera\":null";
 }
+// Module-relative caller location only; do not dump pointers or unrelated memory.
+static void callerJson(std::ostream& out,void* address){
+ auto a=reinterpret_cast<uintptr_t>(address);auto g=gameAddress(0x400000);
+ auto sm=reinterpret_cast<uintptr_t>(GetModuleHandleW(L"samp.dll"));
+ if(a>=g&&a-g<0x1177000)out<<"{\"module\":\"gta_sa.exe\",\"rva\":"<<(a-g)<<'}';
+ else if(sm&&a>=sm&&a-sm<0x330000)out<<"{\"module\":\"samp.dll\",\"rva\":"<<(a-sm)<<'}';
+ else out<<"{\"module\":\"other_or_unknown\",\"rva\":null}";
+}
+static void fpJson(std::ostream& out){
+ unsigned short cw=0;
+#if defined(_MSC_VER) && defined(_M_IX86)
+ __asm { fnstcw cw }
+ out<<"{\"x87_control_word\":"<<unsigned(cw);
+#else
+ out<<"{\"x87_control_word\":null";
+#endif
+ out<<",\"mxcsr\":";
+ if(IsProcessorFeaturePresent(PF_XMMI_INSTRUCTIONS_AVAILABLE))out<<_mm_getcsr();else out<<"null";
+ out<<'}';
+}
+// Observe the game's own lookup calls, not an extra call into the game.
+using InfoFn=void*(__cdecl*)(int,unsigned char);
+static InfoFn originalInfo=nullptr;
+static void* __cdecl recordInfo(int weapon,unsigned char skill){
+ void* caller=_ReturnAddress();
+ void* result=originalInfo(weapon,skill);
+ if(activeShot){try{
+  std::ostringstream o;o<<std::setprecision(9)<<"{\"event\":\"weapon_info\",\"shot\":"<<activeShot<<",\"rays_started\":"<<nextRay<<",\"weapon\":"<<weapon<<",\"requested_skill\":"<<unsigned(skill)<<",\"caller\":";callerJson(o,caller);
+  std::array<unsigned char,0x70> b{};
+  o<<",\"info\":";
+  if(!result||!get(reinterpret_cast<uintptr_t>(result),b))o<<"null";
+  else{
+   auto u32=[&](size_t k){uint32_t v;std::memcpy(&v,b.data()+k,4);return v;};
+   auto fl=[&](size_t k){float v;std::memcpy(&v,b.data()+k,4);number(o,v);};
+   uint16_t damage=0;std::memcpy(&damage,b.data()+0x22,2);
+   o<<"{\"fire_type\":"<<u32(0)<<",\"target_range\":";fl(4);o<<",\"range\":";fl(8);
+   o<<",\"damage\":"<<damage<<",\"flags\":"<<u32(0x18)<<",\"skill\":"<<u32(0x30)<<",\"accuracy\":";fl(0x38);
+   o<<",\"muzzle\":[";fl(0x24);o<<',';fl(0x28);o<<',';fl(0x2C);o<<"]}";
+  }
+  o<<'}';queueFrame(o.str());
+ }catch(...){++dropped;}}
+ return result;
+}
+using RangeFn=float(__cdecl*)(void*,void*);
+static RangeFn originalRange=nullptr;
+static float __cdecl recordRange(void* target,void* owner){
+ void* caller=_ReturnAddress();
+ const float result=originalRange(target,owner);
+ if(activeShot){try{
+  std::ostringstream o;o<<std::setprecision(9)<<"{\"event\":\"range_multiplier\",\"shot\":"<<activeShot<<",\"rays_started\":"<<nextRay<<",\"target_present\":"<<(target?"true":"false")<<",\"value\":";number(o,result);
+  o<<",\"caller\":";callerJson(o,caller);o<<'}';queueFrame(o.str());
+ }catch(...){++dropped;}}
+ return result;
+}
 using FireFn=bool(__thiscall*)(void*,void*,Vec3*,Vec3*,void*,Vec3*,Vec3*,bool,bool);
 static FireFn originalFire=nullptr;
 static bool __fastcall recordFire(void* weapon,void*,void* firing,Vec3* origin,Vec3* muzzle,void* targetEntity,Vec3* target,Vec3* driveBy,bool arg6,bool flash){
+ void* caller=_ReturnAddress();
  auto ped=localPed();bool local=ped&&reinterpret_cast<uintptr_t>(firing)==ped;unsigned long long id=0;
  // Never let diagnostic exceptions skip the original call.
  if(local){try{
@@ -174,6 +232,7 @@ static bool __fastcall recordFire(void* weapon,void*,void* firing,Vec3* origin,V
   o<<",\"origin_argument\":";vectorJson(o,origin);o<<",\"muzzle_argument\":";vectorJson(o,muzzle);
   o<<",\"target_argument\":";vectorJson(o,target);o<<",\"driveby_argument\":";vectorJson(o,driveBy);
   o<<",\"target_entity_present\":"<<(targetEntity?"true":"false")<<",\"arg6\":"<<(arg6?"true":"false")<<",\"muzzle_flag\":"<<(flash?"true":"false")<<',';
+  o<<"\"caller\":";callerJson(o,caller);o<<",\"fp_state\":";fpJson(o);o<<',';
   captureState(o,ped);o<<'}';queueFrame(o.str());
  }catch(...){++dropped;}}
  ShotScope scope(local?id:0);
@@ -224,21 +283,28 @@ static void tryRays(){
  raysEnabled=true;recordStatus("RAY_RECORDER_ENABLED");
 }
 // Diagnostic site snapshots: never exclude our own patches or assert trust.
-static constexpr uintptr_t siteAddresses[]={0x73FB10,0x514970,0x742300,0x741C00,0x6859A0,0x56BA00};
-static constexpr const char* siteNames[]={"fire_instant_hit","camera_projection","fire","first_person","player_weapon_task","world_los"};
+static constexpr uintptr_t siteAddresses[]={0x73FB10,0x514970,0x742300,0x741C00,0x6859A0,0x56BA00,0x743C60,0x73B380};
+static constexpr const char* siteNames[]={"fire_instant_hit","camera_projection","fire","first_person","player_weapon_task","world_los","weapon_info","range_multiplier"};
 static void recordDiskSites(){
- for(unsigned i=0;i<6;++i){std::array<unsigned char,64> b{};if(diskSite(siteAddresses[i],b))diskHashes[i]=hash(b.data(),static_cast<ULONG>(b.size()));}
+ for(unsigned i=0;i<8;++i){std::array<unsigned char,64> b{};if(diskSite(siteAddresses[i],b))diskHashes[i]=hash(b.data(),static_cast<ULONG>(b.size()));}
 }
 static void recordSites(){
  if(!fireEnabled)return;
  try{
   std::ostringstream o;o<<"{\"event\":\"site_integrity\",\"tick\":"<<GetTickCount64()<<",\"fire_hook\":true,\"ray_hook\":"<<(raysEnabled?"true":"false")<<",\"sites\":{";
-  for(unsigned i=0;i<6;++i){std::array<unsigned char,64> b{};if(i)o<<',';o<<'"'<<siteNames[i]<<"\":";
+  for(unsigned i=0;i<8;++i){std::array<unsigned char,64> b{};if(i)o<<',';o<<'"'<<siteNames[i]<<"\":";
    if(get(gameAddress(siteAddresses[i]),b)){auto d=hash(b.data(),static_cast<ULONG>(b.size()));o<<'"'<<d<<'"';}else o<<"null";}
   o<<"},\"disk_sites\":{";
-  for(unsigned i=0;i<6;++i){if(i)o<<',';o<<'"'<<siteNames[i]<<"\":";if(isHex(diskHashes[i]))o<<'"'<<diskHashes[i]<<'"';else o<<"null";}
+  for(unsigned i=0;i<8;++i){if(i)o<<',';o<<'"'<<siteNames[i]<<"\":";if(isHex(diskHashes[i]))o<<'"'<<diskHashes[i]<<'"';else o<<"null";}
   o<<"}}";queueFrame(o.str());
  }catch(...){++dropped;}
+}
+static bool tryExtraHook(uintptr_t va,void* detour,void** original,const char* name){
+ auto site=gameAddress(va);std::array<unsigned char,64> disk{},live{};
+ if(!diskSite(va,disk)||!get(site,live)||disk!=live||disk[0]==0xE9||disk[0]==0xEB||disk[0]==0xCC||disk[0]==0||disk[0]==0xFF){recordStatus(std::string(name)+"_REFUSED_ENTRY");return false;}
+ if(MH_CreateHook(reinterpret_cast<void*>(site),detour,original)!=MH_OK){recordStatus(std::string(name)+"_CREATE_FAILED");return false;}
+ if(MH_EnableHook(reinterpret_cast<void*>(site))!=MH_OK){MH_RemoveHook(reinterpret_cast<void*>(site));recordStatus(std::string(name)+"_ENABLE_FAILED");return false;}
+ recordStatus(std::string(name)+"_ENABLED");return true;
 }
 static void tryRecorder(){
  if(!recorderAllowed||recorderAttempted||!GetModuleHandleW(L"samp.dll")||!localPed())return;
@@ -252,11 +318,16 @@ static void tryRecorder(){
  if(MH_CreateHook(site,reinterpret_cast<void*>(&recordFire),reinterpret_cast<void**>(&originalFire))!=MH_OK){recordStatus("MINHOOK_CREATE_FAILED");return;}
  if(MH_EnableHook(site)!=MH_OK){recordStatus("MINHOOK_ENABLE_FAILED");return;}
  fireEnabled=true;recordStatus("FIRE_ENTRY_RECORDER_ENABLED");tryRays();
+ if(infoRequested){
+  tryExtraHook(0x743C60,reinterpret_cast<void*>(&recordInfo),reinterpret_cast<void**>(&originalInfo),"WEAPON_INFO_RECORDER");
+  tryExtraHook(0x73B380,reinterpret_cast<void*>(&recordRange),reinterpret_cast<void**>(&originalRange),"RANGE_MULTIPLIER_RECORDER");
+ }
 }
 static void setupRecorder(const std::filesystem::path& dir){
  framePath=dir/L"ShotGuard-frames.jsonl";
  if(!std::filesystem::exists(dir/L"ShotGuard-record.enable"))return;
  raysRequested=std::filesystem::exists(dir/L"ShotGuard-rays.enable");
+ infoRequested=std::filesystem::exists(dir/L"ShotGuard-info.enable");
  recordStatus("START_BUILD_CHECK");
  wchar_t exe[32768]{};auto n=GetModuleFileNameW(nullptr,exe,32768);
  if(!n||n>=32768||fileDigest(exe)!=expectedGame||fileDigest(std::filesystem::path(exe).parent_path()/L"samp.dll")!=expectedSamp){recordStatus("REFUSED_DISK_FINGERPRINT");return;}
