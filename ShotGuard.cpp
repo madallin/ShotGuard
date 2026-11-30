@@ -1,6 +1,7 @@
 // Voluntarily installed 32-bit Windows ASI; local test only.
-// Reads ONLY the current game's executable .text section; no process injection,
-// no scanning other processes, no hooks, no memory writes, no packet modification.
+// Local opt-in game instrumentation. Reads the current game only.
+// MinHook installs a diagnostic detour only on an explicitly enabled, matching build.
+// No packet modification, remote injection, or other-process scanning.
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
@@ -13,6 +14,14 @@
 #include <cstring>
 #include <algorithm>
 #include <cstdio>
+#include <MinHook.h>
+#include <mutex>
+#include <deque>
+#include <sstream>
+#include <iomanip>
+#include <cmath>
+#include <cstdint>
+#include <atomic>
 #pragma comment(lib,"ws2_32.lib")
 #pragma comment(lib,"bcrypt.lib")
 static HMODULE selfModule;
@@ -76,6 +85,106 @@ static std::string gameText(){
   auto digest=hash(snapshot.data(),n);if(isHex(digest))recordText(snapshot,s.VirtualAddress,digest);return digest;
  }return {};
 }
+
+// Build-specific experiment. These disk hashes establish compatibility only.
+static constexpr char expectedGame[]="b5171a83f8d04247f90a8f845a1a81753deaa2d111f1087e0f7300d9b537c611";
+static constexpr char expectedSamp[]="7e30f3c9cd99d5e2932410f486e8139affa2dad19bd65ad9c328f6a4071943f7";
+static constexpr unsigned char expectedFire[]={0x6a,0xff,0x68,0xbb,0x8e,0x84,0x00,0x64,0xa1,0x00,0x00,0x00,0x00,0x50,0x64,0x89,0x25,0x00,0x00,0x00,0x00,0x81,0xec,0x98,0x01,0x00,0x00,0x53,0x55,0x56,0x57,0x8b,0xbc,0x24,0xb8,0x01,0x00,0x00,0x33,0xed,0x3b,0xfd,0x8b,0xf1,0x89,0x74,0x24,0x50,0x74,0x19,0x8a,0x47,0x36,0x24,0x07,0x3c,0x03,0x75,0x10,0x8b,0x0e,0x51,0x8b,0xcf};
+static std::filesystem::path framePath;
+static std::mutex frameMutex;
+static std::deque<std::string> frames;
+static std::atomic<unsigned long> dropped{0};
+static std::atomic<unsigned long long> shotId{0};
+static bool recorderAttempted=false;
+static bool recorderAllowed=false;
+static void recordStatus(const std::string& msg){
+ std::ofstream out(framePath,std::ios::app); if(out)out<<"{\"event\":\"status\",\"state\":\""<<msg<<"\"}\n";
+}
+static void flushFrames(){
+ std::deque<std::string> pending; {std::lock_guard<std::mutex> lock(frameMutex);pending.swap(frames);}
+ std::ofstream out(framePath,std::ios::app);if(!out)return;
+ for(const auto& row:pending)out<<row<<'\n';
+ auto n=dropped.exchange(0);if(n)out<<"{\"event\":\"dropped\",\"count\":"<<n<<"}\n";
+}
+static void queueFrame(std::string row){
+ std::lock_guard<std::mutex> lock(frameMutex);if(frames.size()>=2048){++dropped;return;}frames.push_back(std::move(row));
+}
+static std::string fileDigest(const std::filesystem::path& file){
+ std::ifstream f(file,std::ios::binary|std::ios::ate);if(!f)return {};auto n=f.tellg();
+ if(n<=0||n>32*1024*1024)return {};std::vector<unsigned char> data(static_cast<size_t>(n));f.seekg(0);
+ if(!f.read(reinterpret_cast<char*>(data.data()),static_cast<std::streamsize>(data.size())))return {};
+ return hash(data.data(),static_cast<ULONG>(data.size()));
+}
+template<class T> static bool get(uintptr_t address,T& out){
+ SIZE_T n=0;return address&&ReadProcessMemory(GetCurrentProcess(),reinterpret_cast<const void*>(address),&out,sizeof(T),&n)&&n==sizeof(T);
+}
+static uintptr_t gameAddress(uintptr_t va){return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr))+(va-0x400000);}
+struct Vec3{float x,y,z;};
+static bool finite(Vec3 v){return std::isfinite(v.x)&&std::isfinite(v.y)&&std::isfinite(v.z);}
+static void number(std::ostream& out,float v){if(std::isfinite(v))out<<v;else out<<"null";}
+static void vectorJson(std::ostream& out,const Vec3* p){Vec3 v{};if(!p||!get(reinterpret_cast<uintptr_t>(p),v)||!finite(v)){out<<"null";return;}out<<'['<<v.x<<','<<v.y<<','<<v.z<<']';}
+static void floatJson(std::ostream& out,uintptr_t addr){float v=0;if(get(addr,v))number(out,v);else out<<"null";}
+static uintptr_t localPed(){uintptr_t ped=0;get(gameAddress(0xB7CD98),ped);return ped;}
+static void captureState(std::ostream& out,uintptr_t ped){
+ uintptr_t pd=0;unsigned char acc=0,active=255;unsigned short mode=0;unsigned long clock=0;
+ out<<"\"game_ms\":";if(get(gameAddress(0xB7CB84),clock))out<<clock;else out<<"null";
+ out<<",\"timestep\":";floatJson(out,gameAddress(0xB7CB5C));
+ out<<",\"ped_accuracy\":";if(get(ped+0x71A,acc))out<<unsigned(acc);else out<<"null";
+ out<<",\"attack_counter\":";if(get(ped+0x480,pd)&&pd)floatJson(out,pd+0x2C);else out<<"null";
+ out<<",\"aspect\":";floatJson(out,gameAddress(0xC3EFA4));
+ out<<",\"crosshair_x\":";floatJson(out,gameAddress(0xB6EC14));
+ out<<",\"crosshair_y\":";floatJson(out,gameAddress(0xB6EC10));
+ auto cam=gameAddress(0xB6F028);
+ if(get(cam+0x59,active)&&active<3){
+  auto c=cam+0x174+static_cast<uintptr_t>(active)*0x238;
+  out<<",\"active_camera\":"<<unsigned(active)<<",\"camera_mode\":";if(get(c+0xC,mode))out<<mode;else out<<"null";
+  out<<",\"fov\":";floatJson(out,c+0xB4);
+  out<<",\"camera\":";vectorJson(out,reinterpret_cast<Vec3*>(c+0x19C));
+  out<<",\"front\":";vectorJson(out,reinterpret_cast<Vec3*>(c+0x190));
+  out<<",\"up\":";vectorJson(out,reinterpret_cast<Vec3*>(c+0x1B4));
+ }else out<<",\"active_camera\":null";
+}
+using FireFn=bool(__thiscall*)(void*,void*,Vec3*,Vec3*,void*,Vec3*,Vec3*,bool,bool);
+static FireFn originalFire=nullptr;
+static bool __fastcall recordFire(void* weapon,void*,void* firing,Vec3* origin,Vec3* muzzle,void* targetEntity,Vec3* target,Vec3* driveBy,bool arg6,bool flash){
+ auto ped=localPed();bool local=ped&&reinterpret_cast<uintptr_t>(firing)==ped;unsigned long long id=0;
+ // Never let diagnostic exceptions skip the original call.
+ if(local){try{
+  id=++shotId;std::ostringstream o;o<<std::setprecision(9);unsigned long w=0,ammo=0;
+  o<<"{\"event\":\"fire_entry\",\"shot\":"<<id<<",\"tick\":"<<GetTickCount64()<<",\"weapon\":";
+  if(get(reinterpret_cast<uintptr_t>(weapon),w))o<<w;else o<<"null";
+  o<<",\"ammo_total\":";if(get(reinterpret_cast<uintptr_t>(weapon)+0xC,ammo))o<<ammo;else o<<"null";
+  o<<",\"origin_argument\":";vectorJson(o,origin);o<<",\"muzzle_argument\":";vectorJson(o,muzzle);
+  o<<",\"target_argument\":";vectorJson(o,target);o<<",\"driveby_argument\":";vectorJson(o,driveBy);
+  o<<",\"target_entity_present\":"<<(targetEntity?"true":"false")<<",\"arg6\":"<<(arg6?"true":"false")<<",\"muzzle_flag\":"<<(flash?"true":"false")<<',';
+  captureState(o,ped);o<<'}';queueFrame(o.str());
+ }catch(...){++dropped;}}
+ const bool result=originalFire(weapon,firing,origin,muzzle,targetEntity,target,driveBy,arg6,flash);
+ if(local&&id){try{std::ostringstream o;o<<std::setprecision(9)<<"{\"event\":\"fire_return\",\"shot\":"<<id<<",\"result\":"<<(result?"true":"false")<<",\"tick\":"<<GetTickCount64()<<',';captureState(o,ped);o<<'}';queueFrame(o.str());}catch(...){++dropped;}}
+ return result;
+}
+static void tryRecorder(){
+ if(!recorderAllowed||recorderAttempted||!GetModuleHandleW(L"samp.dll")||!localPed())return;
+ recorderAttempted=true;
+ wchar_t sampPath[32768]{};auto pathLen=GetModuleFileNameW(GetModuleHandleW(L"samp.dll"),sampPath,32768);
+ if(!pathLen||pathLen>=32768||fileDigest(sampPath)!=expectedSamp){recordStatus("REFUSED_LOADED_SAMP_FINGERPRINT");return;}
+ auto site=reinterpret_cast<void*>(gameAddress(0x73FB10));unsigned char current[sizeof(expectedFire)]{};
+ if(!get(reinterpret_cast<uintptr_t>(site),current)||std::memcmp(current,expectedFire,sizeof(current))){recordStatus("REFUSED_LIVE_ENTRY_MISMATCH");return;}
+ // This modifies only the verified entry in this explicitly opted-in game.
+ if(MH_Initialize()!=MH_OK){recordStatus("MINHOOK_INIT_FAILED");return;}
+ if(MH_CreateHook(site,reinterpret_cast<void*>(&recordFire),reinterpret_cast<void**>(&originalFire))!=MH_OK){recordStatus("MINHOOK_CREATE_FAILED");return;}
+ if(MH_EnableHook(site)!=MH_OK){recordStatus("MINHOOK_ENABLE_FAILED");return;}
+ recordStatus("FIRE_ENTRY_RECORDER_ENABLED");
+}
+static void setupRecorder(const std::filesystem::path& dir){
+ framePath=dir/L"ShotGuard-frames.jsonl";
+ if(!std::filesystem::exists(dir/L"ShotGuard-record.enable"))return;
+ recordStatus("START_BUILD_CHECK");
+ wchar_t exe[32768]{};auto n=GetModuleFileNameW(nullptr,exe,32768);
+ if(!n||n>=32768||fileDigest(exe)!=expectedGame||fileDigest(std::filesystem::path(exe).parent_path()/L"samp.dll")!=expectedSamp){recordStatus("REFUSED_DISK_FINGERPRINT");return;}
+ recorderAllowed=true;recordStatus("WAITING_FOR_LOCAL_PED");
+}
+
 static bool sendAll(SOCKET s,const std::string& data){size_t i=0;while(i<data.size()){int n=send(s,data.data()+i,static_cast<int>(data.size()-i),0);if(n<=0)return false;i+=n;}return true;}
 static std::string line(SOCKET s){std::string r;char c;while(r.size()<128){if(recv(s,&c,1,0)!=1)return {};if(c=='\n')return r;r+=c;}return {};}
 static void heartbeat(const std::string& token){
@@ -93,6 +202,7 @@ static DWORD WINAPI worker(LPVOID){
  // Pin this voluntary module for the lifetime of the process to avoid unloading
  // code while the worker is active. The game process exit stops the thread.
  HMODULE pin=nullptr;GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,reinterpret_cast<LPCWSTR>(&worker),&pin);
- for(;;){heartbeat(token);Sleep(2000);}
+ setupRecorder(std::filesystem::path(path).parent_path());
+ for(;;){tryRecorder();if(recorderAllowed)flushFrames();heartbeat(token);Sleep(2000);}
 }
 BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){selfModule=instance;DisableThreadLibraryCalls(instance);HANDLE thread=CreateThread(nullptr,0,worker,nullptr,0,nullptr);if(thread)CloseHandle(thread);}return TRUE;}
