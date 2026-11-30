@@ -1,4 +1,4 @@
-// V22 experimental lifecycle recorder. Voluntarily installed 32-bit Windows ASI; local test only.
+// V22.1 experimental lifecycle recorder (independent writer). Voluntarily installed 32-bit Windows ASI; local test only.
 // Local opt-in game instrumentation. Reads the current game only.
 // MinHook installs a diagnostic detour only on an explicitly enabled, matching build.
 // No packet modification, remote injection, or other-process scanning.
@@ -94,6 +94,9 @@ static constexpr char expectedSamp[]="7e30f3c9cd99d5e2932410f486e8139affa2dad19b
 static constexpr unsigned char expectedFire[]={0x6a,0xff,0x68,0xbb,0x8e,0x84,0x00,0x64,0xa1,0x00,0x00,0x00,0x00,0x50,0x64,0x89,0x25,0x00,0x00,0x00,0x00,0x81,0xec,0x98,0x01,0x00,0x00,0x53,0x55,0x56,0x57,0x8b,0xbc,0x24,0xb8,0x01,0x00,0x00,0x33,0xed,0x3b,0xfd,0x8b,0xf1,0x89,0x74,0x24,0x50,0x74,0x19,0x8a,0x47,0x36,0x24,0x07,0x3c,0x03,0x75,0x10,0x8b,0x0e,0x51,0x8b,0xcf};
 static std::filesystem::path framePath;
 static std::mutex frameMutex;
+static std::mutex frameFileMutex; // Serialize status and batch writes.
+static constexpr size_t frameCapacity=16384;
+static constexpr DWORD flushIntervalMs=50;
 static std::deque<std::string> frames;
 static std::atomic<unsigned long> dropped{0};
 static std::atomic<unsigned long long> shotId{0};
@@ -127,17 +130,20 @@ struct ShotScope {
  ~ShotScope(){activeShot=savedShot;nextRay=savedRay;}
 };
 static void recordStatus(const std::string& msg){
+ std::lock_guard<std::mutex> fileLock(frameFileMutex);
  std::ofstream out(framePath,std::ios::app); if(out)out<<"{\"event\":\"status\",\"state\":\""<<msg<<"\"}\n";
 }
 static void flushFrames(){
  std::deque<std::string> pending; {std::lock_guard<std::mutex> lock(frameMutex);pending.swap(frames);}
+ if(pending.empty()&&!dropped.load())return;
+ std::lock_guard<std::mutex> fileLock(frameFileMutex);
  std::ofstream out(framePath,std::ios::app);if(!out){dropped+=static_cast<unsigned long>(pending.size());return;}
  for(const auto& row:pending)out<<row<<'\n';
  auto n=dropped.exchange(0);if(n)out<<"{\"event\":\"dropped\",\"count\":"<<n<<"}\n";
  out.flush();if(!out)dropped+=n+static_cast<unsigned long>(pending.size());
 }
 static void queueFrame(std::string row){
- std::lock_guard<std::mutex> lock(frameMutex);if(frames.size()>=2048){++dropped;return;}frames.push_back(std::move(row));
+ std::lock_guard<std::mutex> lock(frameMutex);if(frames.size()>=frameCapacity){++dropped;return;}frames.push_back(std::move(row));
 }
 static std::string fileDigest(const std::filesystem::path& file){
  std::ifstream f(file,std::ios::binary|std::ios::ate);if(!f)return {};auto n=f.tellg();
@@ -454,6 +460,11 @@ static void heartbeat(const std::string& token){
  if(connect(s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))==0){auto nonce=line(s);auto digest=gameText();if(isHex(nonce)&&isHex(digest)){auto msg=nonce+":"+digest;auto sig=hash(reinterpret_cast<const unsigned char*>(msg.data()),static_cast<ULONG>(msg.size()),&token);if(isHex(sig)&&sendAll(s,digest+" "+sig+"\n"))line(s);}}
  closesocket(s);
 }
+// Dedicated disk writer: no heartbeat socket operations or game-memory reads.
+// Module is pinned by worker before this thread is launched.
+static DWORD WINAPI frameWriter(LPVOID){
+ for(;;){flushFrames();Sleep(flushIntervalMs);}
+}
 static DWORD WINAPI worker(LPVOID){
  wchar_t path[32768]{};auto n=GetModuleFileNameW(selfModule,path,32768);if(!n||n>=32768)return 0;
  diagnosticPath=std::filesystem::path(path).parent_path()/L"ShotGuard-diagnostic.log";
@@ -463,6 +474,18 @@ static DWORD WINAPI worker(LPVOID){
  // code while the worker is active. The game process exit stops the thread.
  HMODULE pin=nullptr;GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,reinterpret_cast<LPCWSTR>(&worker),&pin);
  setupRecorder(std::filesystem::path(path).parent_path());
- for(;;){tryRecorder();if(recorderAllowed){recordSites();flushFrames();}heartbeat(token);Sleep(2000);}
+ bool writerAttempted=false,writerStarted=false;
+ for(;;){
+  tryRecorder();
+  // Start only after tryRecorder has completed all hook status writes.
+  if(recorderAllowed&&recorderAttempted&&!writerAttempted){
+   writerAttempted=true;
+   HANDLE writer=CreateThread(nullptr,0,frameWriter,nullptr,0,nullptr);
+   if(writer){writerStarted=true;CloseHandle(writer);recordStatus("V22_1_INDEPENDENT_WRITER_ENABLED");}
+   else recordStatus("V22_1_WRITER_START_FAILED");
+  }
+  if(recorderAllowed){recordSites();if(!writerStarted)flushFrames();}
+  heartbeat(token);Sleep(2000);
+ }
 }
 BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,LPVOID){if(reason==DLL_PROCESS_ATTACH){selfModule=instance;DisableThreadLibraryCalls(instance);HANDLE thread=CreateThread(nullptr,0,worker,nullptr,0,nullptr);if(thread)CloseHandle(thread);}return TRUE;}
