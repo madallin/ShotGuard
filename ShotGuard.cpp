@@ -1,4 +1,4 @@
-// Voluntarily installed 32-bit Windows ASI; local test only.
+// V22 experimental lifecycle recorder. Voluntarily installed 32-bit Windows ASI; local test only.
 // Local opt-in game instrumentation. Reads the current game only.
 // MinHook installs a diagnostic detour only on an explicitly enabled, matching build.
 // No packet modification, remote injection, or other-process scanning.
@@ -104,6 +104,20 @@ static bool raysEnabled=false;
 static bool fireEnabled=false;
 static std::array<std::string,8> diskHashes{};
 static bool infoRequested=false;
+static bool taskRequested=false,dispatchRequested=false,updateRequested=false;
+static std::atomic<unsigned long long> lifecycleId{0};
+static thread_local unsigned long long taskScope=0,dispatchScope=0,updateScope=0;
+static thread_local uintptr_t dispatchWeapon=0;
+struct DispatchWeaponScope {
+ uintptr_t saved;
+ explicit DispatchWeaponScope(uintptr_t w):saved(dispatchWeapon){dispatchWeapon=w;}
+ ~DispatchWeaponScope(){dispatchWeapon=saved;}
+};
+struct LifecycleScope {
+ unsigned long long& slot; unsigned long long saved;
+ LifecycleScope(unsigned long long& s,unsigned long long id):slot(s),saved(s){slot=id;}
+ ~LifecycleScope(){slot=saved;}
+};
 static thread_local unsigned long long activeShot=0;
 static thread_local unsigned int nextRay=0;
 // A nested call must restore the surrounding shot scope, even on C++ unwind.
@@ -117,9 +131,10 @@ static void recordStatus(const std::string& msg){
 }
 static void flushFrames(){
  std::deque<std::string> pending; {std::lock_guard<std::mutex> lock(frameMutex);pending.swap(frames);}
- std::ofstream out(framePath,std::ios::app);if(!out)return;
+ std::ofstream out(framePath,std::ios::app);if(!out){dropped+=static_cast<unsigned long>(pending.size());return;}
  for(const auto& row:pending)out<<row<<'\n';
  auto n=dropped.exchange(0);if(n)out<<"{\"event\":\"dropped\",\"count\":"<<n<<"}\n";
+ out.flush();if(!out)dropped+=n+static_cast<unsigned long>(pending.size());
 }
 static void queueFrame(std::string row){
  std::lock_guard<std::mutex> lock(frameMutex);if(frames.size()>=2048){++dropped;return;}frames.push_back(std::move(row));
@@ -246,6 +261,65 @@ static float __cdecl recordRange(void* target,void* owner){
  }catch(...){++dropped;}}
  return result;
 }
+// V22 records function-boundary observations, not the exact internal update
+// instruction. Raw binary32 bits avoid additional floating-point conversions.
+static void u32Json(std::ostream& o,uintptr_t address){uint32_t x=0;if(get(address,x))o<<x;else o<<"null";}
+static void byteJson(std::ostream& o,uintptr_t address){uint8_t x=0;if(get(address,x))o<<unsigned(x);else o<<"null";}
+static void presenceJson(std::ostream& o,uintptr_t address){uintptr_t x=0;bool known=get(address,x);boolJson(o,known,x!=0);}
+static uintptr_t selectedWeapon(uintptr_t ped){uint8_t slot=255;if(!get(ped+0x718,slot)||slot>=13)return 0;return ped+0x5A0+uintptr_t(slot)*0x1C;}
+static void lifecycleScopes(std::ostream& o){
+ o<<"{\"task\":"<<taskScope<<",\"dispatch\":"<<dispatchScope<<",\"update\":"<<updateScope<<'}';
+}
+static void lifecycleSnapshot(std::ostream& o,uintptr_t ped,uintptr_t weapon,uintptr_t task){
+ uintptr_t pd=0;bool pdKnown=get(ped+0x480,pd)&&pd;
+ o<<"{\"game_ms\":";u32Json(o,gameAddress(0xB7CB84));
+ o<<",\"timestep_bits\":";u32Json(o,gameAddress(0xB7CB5C));
+ o<<",\"counter_bits\":";if(pdKnown)u32Json(o,pd+0x2C);else o<<"null";
+ o<<",\"selected_slot\":";byteJson(o,ped+0x718);
+ o<<",\"weapon_state\":";
+ if(weapon){o<<"{\"type\":";u32Json(o,weapon);o<<",\"state\":";u32Json(o,weapon+4);o<<",\"clip\":";u32Json(o,weapon+8);o<<",\"total\":";u32Json(o,weapon+12);o<<",\"deadline\":";u32Json(o,weapon+16);o<<'}';}else o<<"null";
+ o<<",\"task_raw\":";
+ if(task){o<<"{\"byte_08\":";byteJson(o,task+8);o<<",\"byte_0d\":";byteJson(o,task+0xD);o<<",\"byte_0f\":";byteJson(o,task+0xF);o<<",\"byte_10\":";byteJson(o,task+0x10);o<<",\"field_2c_present\":";presenceJson(o,task+0x2C);o<<'}';}else o<<"null";
+ o<<'}';
+}
+static void lifecycleEvent(const char* stage,const char* phase,unsigned long long id,uintptr_t ped,uintptr_t weapon,uintptr_t task,void* caller,int result=-1,int targetPos=-1,int targetEnt=-1,int altPos=-1) noexcept {
+ if(!id)return;
+ try{
+  std::ostringstream o;o<<"{\"event\":\"lifecycle_"<<phase<<"\",\"schema\":1,\"stage\":\""<<stage<<"\",\"call\":"<<id<<",\"thread\":"<<GetCurrentThreadId()<<",\"tick\":"<<GetTickCount64()<<",\"scopes\":";lifecycleScopes(o);
+  o<<",\"caller\":";callerJson(o,caller);o<<",\"result\":";if(result<0)o<<"null";else o<<(result?"true":"false");
+  if(targetPos>=0){o<<",\"argument_presence\":{\"target_position\":"<<(targetPos?"true":"false")<<",\"target_entity\":"<<(targetEnt?"true":"false")<<",\"alternate_position\":"<<(altPos?"true":"false")<<'}';}
+  o<<",\"snapshot\":";lifecycleSnapshot(o,ped,weapon,task);o<<'}';queueFrame(o.str());
+ }catch(...){++dropped;}
+}
+using TaskProcessFn=bool(__thiscall*)(void*,void*);
+static TaskProcessFn originalTaskProcess=nullptr;
+static bool __fastcall recordTaskProcess(void* task,void*,void* owner){
+ void* caller=_ReturnAddress();auto ped=localPed();bool local=ped&&reinterpret_cast<uintptr_t>(owner)==ped;
+ auto id=local?++lifecycleId:0;LifecycleScope scope(taskScope,id);
+ if(id)lifecycleEvent("task","entry",id,ped,selectedWeapon(ped),reinterpret_cast<uintptr_t>(task),caller);
+ bool result=originalTaskProcess(task,owner);
+ if(id)lifecycleEvent("task","return",id,ped,selectedWeapon(ped),result?0:reinterpret_cast<uintptr_t>(task),caller,result);
+ return result;
+}
+using DispatchFn=bool(__thiscall*)(void*,void*,Vec3*,Vec3*,void*,Vec3*,Vec3*);
+static DispatchFn originalDispatch=nullptr;
+static bool __fastcall recordDispatch(void* weapon,void*,void* firing,Vec3* origin,Vec3* muzzle,void* targetEntity,Vec3* target,Vec3* alt){
+ void* caller=_ReturnAddress();auto ped=localPed();bool local=ped&&reinterpret_cast<uintptr_t>(firing)==ped;
+ auto id=local?++lifecycleId:0;LifecycleScope scope(dispatchScope,id);DispatchWeaponScope weaponScope(id?reinterpret_cast<uintptr_t>(weapon):0);
+ if(id)lifecycleEvent("dispatch","entry",id,ped,reinterpret_cast<uintptr_t>(weapon),0,caller,-1,target!=nullptr,targetEntity!=nullptr,alt!=nullptr);
+ bool result=originalDispatch(weapon,firing,origin,muzzle,targetEntity,target,alt);
+ if(id)lifecycleEvent("dispatch","return",id,ped,reinterpret_cast<uintptr_t>(weapon),0,caller,result);
+ return result;
+}
+using WeaponUpdateFn=void(__thiscall*)(void*,void*);
+static WeaponUpdateFn originalWeaponUpdate=nullptr;
+static void __fastcall recordWeaponUpdate(void* weapon,void*,void* owner){
+ void* caller=_ReturnAddress();auto ped=localPed();bool local=ped&&reinterpret_cast<uintptr_t>(owner)==ped&&reinterpret_cast<uintptr_t>(weapon)==selectedWeapon(ped);
+ auto id=local?++lifecycleId:0;LifecycleScope scope(updateScope,id);
+ if(id)lifecycleEvent("update","entry",id,ped,reinterpret_cast<uintptr_t>(weapon),0,caller);
+ originalWeaponUpdate(weapon,owner);
+ if(id)lifecycleEvent("update","return",id,ped,reinterpret_cast<uintptr_t>(weapon),0,caller);
+}
 using FireFn=bool(__thiscall*)(void*,void*,Vec3*,Vec3*,void*,Vec3*,Vec3*,bool,bool);
 static FireFn originalFire=nullptr;
 static bool __fastcall recordFire(void* weapon,void*,void* firing,Vec3* origin,Vec3* muzzle,void* targetEntity,Vec3* target,Vec3* driveBy,bool arg6,bool flash){
@@ -261,7 +335,9 @@ static bool __fastcall recordFire(void* weapon,void*,void* firing,Vec3* origin,V
   o<<",\"target_argument\":";vectorJson(o,target);o<<",\"driveby_argument\":";vectorJson(o,driveBy);
   o<<",\"target_entity_present\":"<<(targetEntity?"true":"false")<<",\"arg6\":"<<(arg6?"true":"false")<<",\"muzzle_flag\":"<<(flash?"true":"false")<<',';
   o<<"\"caller\":";callerJson(o,caller);o<<",\"fp_state\":";fpJson(o);o<<',';
-  captureState(o,ped);if(aimRequested){o<<",\"aiming_state\":";aimingJson(o,ped,targetEntity,target);}o<<'}';queueFrame(o.str());
+  captureState(o,ped);if(aimRequested){o<<",\"aiming_state\":";aimingJson(o,ped,targetEntity,target);}
+  if(taskRequested||dispatchRequested||updateRequested){o<<",\"lifecycle_thread\":"<<GetCurrentThreadId()<<",\"lifecycle_scopes\":";lifecycleScopes(o);o<<",\"dispatch_same_weapon\":";boolJson(o,dispatchScope!=0&&dispatchWeapon!=0,dispatchWeapon==reinterpret_cast<uintptr_t>(weapon));}
+  o<<'}';queueFrame(o.str());
  }catch(...){++dropped;}}
  ShotScope scope(local?id:0);
  const bool result=originalFire(weapon,firing,origin,muzzle,targetEntity,target,driveBy,arg6,flash);
@@ -350,6 +426,9 @@ static void tryRecorder(){
   tryExtraHook(0x743C60,reinterpret_cast<void*>(&recordInfo),reinterpret_cast<void**>(&originalInfo),"WEAPON_INFO_RECORDER");
   tryExtraHook(0x73B380,reinterpret_cast<void*>(&recordRange),reinterpret_cast<void**>(&originalRange),"RANGE_MULTIPLIER_RECORDER");
  }
+ if(taskRequested)tryExtraHook(0x62A380,reinterpret_cast<void*>(&recordTaskProcess),reinterpret_cast<void**>(&originalTaskProcess),"V22_TASK_RECORDER");
+ if(dispatchRequested)tryExtraHook(0x742300,reinterpret_cast<void*>(&recordDispatch),reinterpret_cast<void**>(&originalDispatch),"V22_DISPATCH_RECORDER");
+ if(updateRequested)tryExtraHook(0x73DB40,reinterpret_cast<void*>(&recordWeaponUpdate),reinterpret_cast<void**>(&originalWeaponUpdate),"V22_UPDATE_RECORDER");
 }
 static void setupRecorder(const std::filesystem::path& dir){
  framePath=dir/L"ShotGuard-frames.jsonl";
@@ -357,6 +436,9 @@ static void setupRecorder(const std::filesystem::path& dir){
  raysRequested=std::filesystem::exists(dir/L"ShotGuard-rays.enable");
  infoRequested=std::filesystem::exists(dir/L"ShotGuard-info.enable");
  aimRequested=std::filesystem::exists(dir/L"ShotGuard-aim.enable");
+ taskRequested=std::filesystem::exists(dir/L"ShotGuard-task.enable");
+ dispatchRequested=std::filesystem::exists(dir/L"ShotGuard-dispatch.enable");
+ updateRequested=std::filesystem::exists(dir/L"ShotGuard-update.enable");
  recordStatus("START_BUILD_CHECK");
  wchar_t exe[32768]{};auto n=GetModuleFileNameW(nullptr,exe,32768);
  if(!n||n>=32768||fileDigest(exe)!=expectedGame||fileDigest(std::filesystem::path(exe).parent_path()/L"samp.dll")!=expectedSamp){recordStatus("REFUSED_DISK_FINGERPRINT");return;}
