@@ -12,9 +12,37 @@
 #include <filesystem>
 #include <cstring>
 #include <algorithm>
+#include <cstdio>
 #pragma comment(lib,"ws2_32.lib")
 #pragma comment(lib,"bcrypt.lib")
 static HMODULE selfModule;
+static std::filesystem::path diagnosticPath;
+static std::vector<unsigned char> previousText;
+static DWORD previousRva=0;
+static unsigned long sampleNumber=0;
+// Diagnostic only. Blocks are relative to the beginning of the PE .text
+// section. No baseline is trusted, no changed block is ignored or whitelisted.
+static void recordText(const std::vector<unsigned char>& snapshot,DWORD rva,const std::string& digest){
+ ++sampleNumber;
+ std::ofstream out(diagnosticPath,std::ios::app);
+ if(out){
+  out<<"sample="<<sampleNumber<<" tick="<<GetTickCount64()<<" sha256="<<digest
+     <<" text_rva=0x"<<std::hex<<rva<<std::dec<<" bytes="<<snapshot.size();
+  if(previousText.size()!=snapshot.size()||previousRva!=rva){out<<" initial_snapshot";}
+  else{
+   size_t count=0;std::string offsets;constexpr size_t block=4096;
+   for(size_t i=0;i<snapshot.size();i+=block){
+    const size_t n=std::min(block,snapshot.size()-i);
+    if(std::memcmp(snapshot.data()+i,previousText.data()+i,n)!=0){
+     ++count;if(count<=16){char tmp[32];std::snprintf(tmp,sizeof(tmp)," 0x%08lx",static_cast<unsigned long>(rva+i));offsets+=tmp;}
+    }
+   }
+   out<<" changed_blocks="<<count<<" first_changed_rvas="<<offsets;
+  }
+  out<<'\n';
+ }
+ previousText=snapshot;previousRva=rva;
+}
 static std::string hex(const unsigned char* p,size_t n){static constexpr char d[]="0123456789abcdef";std::string s;for(size_t i=0;i<n;++i){s+=d[p[i]>>4];s+=d[p[i]&15];}return s;}
 static bool isHex(const std::string& s){return s.size()==64&&s.find_first_not_of("0123456789abcdef")==std::string::npos;}
 static std::string hash(const unsigned char* p,ULONG n,const std::string* key=nullptr){
@@ -41,7 +69,11 @@ static std::string gameText(){
  auto secs=IMAGE_FIRST_SECTION(nt);auto count=nt->FileHeader.NumberOfSections;if(!count||count>96||!readable(reinterpret_cast<const unsigned char*>(secs),count*sizeof(IMAGE_SECTION_HEADER)))return {};
  for(unsigned i=0;i<count;++i){const auto& s=secs[i];if(std::memcmp(s.Name,".text",6))continue;
   auto n=s.Misc.VirtualSize;auto size=nt->OptionalHeader.SizeOfImage;if(!n||s.VirtualAddress>=size||n>size-s.VirtualAddress)return {};
-  auto p=base+s.VirtualAddress;if(!readable(p,n))return {};return hash(p,n);
+  auto p=base+s.VirtualAddress;if(!readable(p,n))return {};
+  // Copy once so the whole digest and changed-block comparison use the same
+  // captured bytes. This is not an atomic snapshot of executing game memory.
+  std::vector<unsigned char> snapshot(p,p+n);
+  auto digest=hash(snapshot.data(),n);if(isHex(digest))recordText(snapshot,s.VirtualAddress,digest);return digest;
  }return {};
 }
 static bool sendAll(SOCKET s,const std::string& data){size_t i=0;while(i<data.size()){int n=send(s,data.data()+i,static_cast<int>(data.size()-i),0);if(n<=0)return false;i+=n;}return true;}
@@ -55,6 +87,7 @@ static void heartbeat(const std::string& token){
 }
 static DWORD WINAPI worker(LPVOID){
  wchar_t path[32768]{};auto n=GetModuleFileNameW(selfModule,path,32768);if(!n||n>=32768)return 0;
+ diagnosticPath=std::filesystem::path(path).parent_path()/L"ShotGuard-diagnostic.log";
  std::ifstream f(std::filesystem::path(path).parent_path()/L"ShotGuard.token");std::string token;f>>token;if(!isHex(token))return 0;
  WSADATA w{};if(WSAStartup(MAKEWORD(2,2),&w))return 0;
  // Pin this voluntary module for the lifetime of the process to avoid unloading
