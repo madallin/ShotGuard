@@ -356,17 +356,23 @@ using LosFn=bool(__cdecl*)(const Vec3*,const Vec3*,void*,void**,bool,bool,bool,b
 static LosFn originalLos=nullptr;
 static bool __cdecl recordLos(const Vec3* start,const Vec3* end,void* col,void** entity,
  bool buildings,bool vehicles,bool peds,bool objects,bool dummies,bool seeThrough,bool cameraIgnore,bool shootThrough){
+ void* const collisionCaller=_ReturnAddress();
+ const auto collisionThread=GetCurrentThreadId();
  const auto id=activeShot; const auto ray=id?++nextRay:0;
  if(id){try{
   std::ostringstream o;o<<std::setprecision(9)<<"{\"event\":\"ray_entry\",\"shot\":"<<id<<",\"ray\":"<<ray<<",\"tick\":"<<GetTickCount64()<<",\"start\":";
   vectorJson(o,start);o<<",\"end\":";vectorJson(o,end);
   unsigned flags=unsigned(buildings)|(unsigned(vehicles)<<1)|(unsigned(peds)<<2)|(unsigned(objects)<<3)|(unsigned(dummies)<<4)|(unsigned(seeThrough)<<5)|(unsigned(cameraIgnore)<<6)|(unsigned(shootThrough)<<7);
-  o<<",\"flags\":"<<flags<<'}';queueFrame(o.str());
+  o<<",\"flags\":"<<flags<<",\"collision_schema\":296,\"collision_thread\":"<<collisionThread<<",\"collision_caller\":";callerJson(o,collisionCaller);
+  o<<'}';queueFrame(o.str());
  }catch(...){++dropped;}}
  const bool result=originalLos(start,end,col,entity,buildings,vehicles,peds,objects,dummies,seeThrough,cameraIgnore,shootThrough);
  if(id){try{
   std::ostringstream o;o<<std::setprecision(9)<<"{\"event\":\"ray_return\",\"shot\":"<<id<<",\"ray\":"<<ray<<",\"tick\":"<<GetTickCount64()<<",\"result\":"<<(result?"true":"false")<<",\"point\":";
   if(result)vectorJson(o,reinterpret_cast<const Vec3*>(col));else o<<"null";
+  o<<",\"collision_schema\":296,\"collision_thread\":"<<collisionThread<<",\"collision_caller\":";callerJson(o,collisionCaller);
+  o<<",\"collision_entity_present\":";
+  if(result&&entity)presenceJson(o,reinterpret_cast<uintptr_t>(entity));else o<<"null";
   o<<'}';queueFrame(o.str());
  }catch(...){++dropped;}}
  return result;
