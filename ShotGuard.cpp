@@ -1,4 +1,4 @@
-// V22.1 experimental lifecycle recorder (independent writer). Voluntarily installed 32-bit Windows ASI; local test only.
+// V26.2 experimental lifecycle recorder (optional native localhost transport). Voluntarily installed 32-bit Windows ASI; local test only.
 // Local opt-in game instrumentation. Reads the current game only.
 // MinHook installs a diagnostic detour only on an explicitly enabled, matching build.
 // No packet modification, remote injection, or other-process scanning.
@@ -460,6 +460,7 @@ static void heartbeat(const std::string& token){
  if(connect(s,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))==0){auto nonce=line(s);auto digest=gameText();if(isHex(nonce)&&isHex(digest)){auto msg=nonce+":"+digest;auto sig=hash(reinterpret_cast<const unsigned char*>(msg.data()),static_cast<ULONG>(msg.size()),&token);if(isHex(sig)&&sendAll(s,digest+" "+sig+"\n"))line(s);}}
  closesocket(s);
 }
+#include "NativeLiveWin.h"
 // Dedicated disk writer: no heartbeat socket operations or game-memory reads.
 // Module is pinned by worker before this thread is launched.
 static DWORD WINAPI frameWriter(LPVOID){
@@ -473,7 +474,11 @@ static DWORD WINAPI worker(LPVOID){
  // Pin this voluntary module for the lifetime of the process to avoid unloading
  // code while the worker is active. The game process exit stops the thread.
  HMODULE pin=nullptr;GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,reinterpret_cast<LPCWSTR>(&worker),&pin);
- setupRecorder(std::filesystem::path(path).parent_path());
+ const auto dir=std::filesystem::path(path).parent_path();
+ // Check before setupRecorder writes the startup record. Do not silently upload old bytes.
+ const bool nativeRequested=std::filesystem::exists(dir/L"ShotGuard-v26_2.enable");
+ const bool freshNative=nativeRequested&&!std::filesystem::exists(dir/L"ShotGuard-frames.jsonl")&&!std::filesystem::exists(dir/L"ShotGuard-v26_2.stop");
+ setupRecorder(dir);
  bool writerAttempted=false,writerStarted=false;
  for(;;){
   tryRecorder();
@@ -481,7 +486,13 @@ static DWORD WINAPI worker(LPVOID){
   if(recorderAllowed&&recorderAttempted&&!writerAttempted){
    writerAttempted=true;
    HANDLE writer=CreateThread(nullptr,0,frameWriter,nullptr,0,nullptr);
-   if(writer){writerStarted=true;CloseHandle(writer);recordStatus("V22_1_INDEPENDENT_WRITER_ENABLED");}
+   if(writer){writerStarted=true;CloseHandle(writer);recordStatus("V22_1_INDEPENDENT_WRITER_ENABLED");
+    if(nativeRequested){
+     if(!freshNative)recordStatus("V26_2_NATIVE_REFUSED_STALE_SOURCE");
+     else if(!fireEnabled)recordStatus("V26_2_NATIVE_REFUSED_FIRE_HOOK");
+     else {HANDLE live=CreateThread(nullptr,0,native_live::run,nullptr,0,nullptr);if(live)CloseHandle(live);else recordStatus("V26_2_NATIVE_THREAD_FAILED");}
+    }
+   }
    else recordStatus("V22_1_WRITER_START_FAILED");
   }
   if(recorderAllowed){recordSites();if(!writerStarted)flushFrames();}
